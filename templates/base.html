@@ -366,7 +366,10 @@
             });
         };
         document.addEventListener('DOMContentLoaded', function() { renderMdElements(); });
-        document.addEventListener('htmx:afterSwap', function(e) { renderMdElements(e.detail.target); });
+        // htmx:load fires on each piece of newly swapped-in content. Not htmx:afterSwap's
+        // e.detail.target: with hx-swap="outerHTML" that is the old, detached element, so the
+        // new [data-md] content (e.g. a fresh paper Q&A answer) stayed blank until reload.
+        document.addEventListener('htmx:load', function(e) { renderMdElements(e.detail.elt); });
     </script>
 </body>
 </html>

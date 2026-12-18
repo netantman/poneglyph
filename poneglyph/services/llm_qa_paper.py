@@ -11,6 +11,13 @@ from poneglyph.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Headroom for multi-part questions; the prompt keeps ordinary answers short
+_MAX_ANSWER_TOKENS = 2048
+# Papers up to this many chars are sent whole, so "find every mention" questions see every
+# page. Longer ones get the sections most relevant to the question, up to the same size.
+_MAX_PAPER_CHARS = 250_000
+_TRUNCATED_MARK = "[PDF truncated"
+
 # Skim fields to include in the context block (in display order)
 _SKIM_FIELDS = [
     ("main_claim", "Main claim"),
@@ -72,6 +79,7 @@ async def answer_paper_question(
     """
     from poneglyph.services.llm import call_haiku, call_sonnet
     from poneglyph.services.pdf_manager import extract_pdf_text_with_pages
+    from poneglyph.services import pdf_sections
 
     # Gate: PDF must be a local extractable file
     gate_err = _gate_pdf(paper)
@@ -79,7 +87,21 @@ async def answer_paper_question(
         return "", gate_err
 
     pdf_path = Path(paper["pdf_local_path"])
-    pdf_text = extract_pdf_text_with_pages(pdf_path)
+    paper_id = paper.get("id")
+
+    pdf_text = extract_pdf_text_with_pages(pdf_path, max_chars=_MAX_PAPER_CHARS)
+    is_partial = _TRUNCATED_MARK in pdf_text
+
+    # Too long to send whole: use the sections relevant to the question instead of the first
+    # pages. Lazy-index on first use; keep the first pages if the paper can't be segmented.
+    if is_partial and paper_id is not None:
+        try:
+            if pdf_sections.needs_reindex(paper_id):
+                pdf_sections.index_paper(paper_id, str(pdf_path))
+            pdf_text = pdf_sections.retrieve_sections(paper_id, question, _MAX_PAPER_CHARS) or pdf_text
+        except Exception as exc:
+            logger.warning("section retrieval failed for paper %s: %s", paper_id, exc)
+
     if not pdf_text:
         return "", "Could not extract text from PDF (encrypted or image-only)."
 
@@ -89,9 +111,7 @@ async def answer_paper_question(
         block = _build_skim_block(skim_notes)
         if block:
             skim_block = (
-                "--- Structural skim (what has already been extracted for this topic) ---\n"
-                + block
-                + "\n\n"
+                "--- Structural skim (what has already been extracted for this topic) ---\n" + block + "\n\n"
                 "Use the structural skim to direct your attention to the relevant parts of "
                 "the paper. Do not simply repeat what it says — answer the user's specific "
                 "question from the PDF text.\n"
@@ -100,9 +120,7 @@ async def answer_paper_question(
     deep_block = ""
     if deep_synthesis and deep_synthesis.strip():
         deep_block = (
-            "--- Deep synthesis (prior analysis for this topic) ---\n"
-            + deep_synthesis.strip()[:3000]
-            + "\n\n"
+            "--- Deep synthesis (prior analysis for this topic) ---\n" + deep_synthesis.strip()[:3000] + "\n\n"
             "Use the deep synthesis as additional orientation — it reflects prior analysis "
             "of this paper in this topic's context.\n"
         )
@@ -110,24 +128,25 @@ async def answer_paper_question(
     title = paper.get("title") or "(untitled)"
     year = (paper.get("published_date") or "")[:4] or "n.d."
     authors = paper.get("authors") or []
-    authors_str = (
-        ", ".join(authors[:6]) if isinstance(authors, list) else str(authors)
-    ) or "Unknown authors"
+    authors_str = (", ".join(authors[:6]) if isinstance(authors, list) else str(authors)) or "Unknown authors"
     topic_name = topic.get("name") or ""
     problems = topic.get("problem_statements") or []
     problems_str = "; ".join(str(p) for p in problems[:3])[:300] if problems else ""
     topic_ctx = f"{topic_name}" + (f" — {problems_str}" if problems_str else "")
 
-    truncation_note = (
-        "\nNote: the PDF text below is truncated — if the answer is not found, "
-        "it may appear in pages not shown.\n"
-        if "[PDF truncated" in pdf_text
+    partial_note = (
+        "\nNote: the paper is too long to include in full, so the PDF text below is only part of it. "
+        "If the answer is not found, say it may be in pages not shown. If asked for every or all "
+        "instances, say the list covers only the pages provided and may be incomplete.\n"
+        if is_partial
         else ""
     )
 
     system_prompt = f"""\
 You are a research assistant. Answer the user's question about the paper below using only \
-the provided PDF text. Be concise (2–5 sentences). Always cite the specific page number(s) \
+the provided PDF text. Be concise (2–5 sentences), unless the question asks for a list or for \
+every instance of something: then go through the text page by page and list every match, one \
+short bullet each, including brief mentions, footnotes and table notes. Always cite the specific page number(s) \
 where you found the answer, e.g. "(p. 4)" or "(pp. 7–8)".
 
 If the answer is not clearly present in the provided text, say so explicitly — e.g. \
@@ -140,7 +159,7 @@ Paper: {title} ({year})
 Authors: {authors_str}
 Topic context: {topic_ctx}
 
-{skim_block}{deep_block}{truncation_note}
+{skim_block}{deep_block}{partial_note}
 PDF text (page-annotated):
 {pdf_text}"""
 
@@ -149,9 +168,10 @@ PDF text (page-annotated):
 
     if is_sonnet:
         from poneglyph.services.llm import call_sonnet
+
         result = await call_sonnet(
             f"{system_prompt}\n\nQuestion: {question}",
-            max_tokens=600,
+            max_tokens=_MAX_ANSWER_TOKENS,
             model=use_model,
         )
         if not result:
@@ -160,7 +180,7 @@ PDF text (page-annotated):
     else:
         # call_haiku takes a single user prompt string; prepend system as prefix
         full_prompt = f"{system_prompt}\n\nQuestion: {question}"
-        result, err = await call_haiku(full_prompt, max_tokens=600)
+        result, err = await call_haiku(full_prompt, max_tokens=_MAX_ANSWER_TOKENS)
         if err:
             return "", f"API error: {err}"
         if not result:

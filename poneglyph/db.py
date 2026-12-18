@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 # Bump this whenever a destructive migration is added. _migrate() compares against
 # PRAGMA user_version and only runs newer steps, so we don't re-execute migrations
 # on every boot.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 9
 
 _SCHEMA_SQL = """
 -- Topics: user-defined research areas with keywords, steering, and LLM skill prompts
@@ -161,6 +161,23 @@ CREATE TABLE IF NOT EXISTS paper_embeddings (
     embedding   BLOB NOT NULL
 );
 
+-- Per-paper PDF sections for section-level retrieval (Q&A). One row per section,
+-- with the section's embedding for relevance ranking against a question.
+CREATE TABLE IF NOT EXISTS paper_sections (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    paper_id     INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    ordinal      INTEGER NOT NULL,                    -- 0-based document order
+    section_type TEXT NOT NULL DEFAULT 'body',        -- front|abstract|introduction|method|...
+    title        TEXT NOT NULL DEFAULT '',
+    page_start   INTEGER,
+    page_end     INTEGER,
+    char_count   INTEGER NOT NULL DEFAULT 0,
+    body         TEXT NOT NULL DEFAULT '',            -- includes [Page N] markers
+    embedding    BLOB,
+    indexed_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(paper_id, ordinal)
+);
+
 -- Topic problem-statement embeddings (one row per PS)
 CREATE TABLE IF NOT EXISTS topic_embeddings (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -233,6 +250,12 @@ CREATE TABLE IF NOT EXISTS pending_skims (
     status    TEXT NOT NULL DEFAULT 'pending',           -- 'pending' | 'done' | 'error'
     error_msg TEXT,
     UNIQUE(topic_id, paper_id)
+);
+
+-- File paths dismissed by the user on the Untracked Papers page
+CREATE TABLE IF NOT EXISTS untracked_file_marks (
+    path       TEXT PRIMARY KEY,
+    marked_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- FTS5 virtual table for full-text keyword search across papers
@@ -665,6 +688,37 @@ def _migrate(conn: sqlite3.Connection) -> None:
         t_cols_v7 = {row[1] for row in conn.execute("PRAGMA table_info(topics)").fetchall()}
         if "skim_field_labels" not in t_cols_v7:
             conn.execute("ALTER TABLE topics ADD COLUMN skim_field_labels TEXT")
+
+    # ── Schema version 8: untracked_file_marks ───────────────────────────────
+    if current < 8:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS untracked_file_marks (
+                path       TEXT PRIMARY KEY,
+                marked_at  TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+
+    # ── Schema version 9: per-paper PDF sections for section-level retrieval ──
+    if current < 9:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS paper_sections (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                paper_id     INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+                ordinal      INTEGER NOT NULL,
+                section_type TEXT NOT NULL DEFAULT 'body',
+                title        TEXT NOT NULL DEFAULT '',
+                page_start   INTEGER,
+                page_end     INTEGER,
+                char_count   INTEGER NOT NULL DEFAULT 0,
+                body         TEXT NOT NULL DEFAULT '',
+                embedding    BLOB,
+                indexed_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(paper_id, ordinal)
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_paper_sections_paper ON paper_sections(paper_id)"
+        )
 
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
