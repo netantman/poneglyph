@@ -4,7 +4,9 @@ Uses Haiku by default (cheap, fast for short factual answers). Requires a local 
 with extractable text; no abstract-only fallback (page citations require real page text).
 """
 
+import json
 import logging
+import re
 from pathlib import Path
 
 from poneglyph.config import settings
@@ -17,6 +19,72 @@ _MAX_ANSWER_TOKENS = 2048
 # page. Longer ones get the sections most relevant to the question, up to the same size.
 _MAX_PAPER_CHARS = 250_000
 _TRUNCATED_MARK = "[PDF truncated"
+
+# "Find every mention" questions also get an exact text search over the whole PDF, because
+# the model alone skips brief mentions (footnotes, summary bullets) even with every page.
+_EXHAUSTIVE_RE = re.compile(
+    r"\b(all|every|each|list|where|find|mention\w*|occurrences?|instances?|locations?|places?)\b", re.I
+)
+_FULL_TEXT_CHARS = 2_000_000
+_SNIPPET_RADIUS = 150
+_MAX_MATCH_CHARS = 40_000
+_PAGE_SPLIT = re.compile(r"^\[Page (\d+)\]$", re.M)
+
+_TERMS_PROMPT = """\
+A user is asking about a research paper. List the words or short phrases to search the paper's \
+text for, to find every place that discusses what they are asking about. Include common variants \
+and use word stems where useful (e.g. "liquid" matches liquid and liquidity). Leave out words \
+about the request itself, such as "find", "mention", "places" or "list". Return only a JSON \
+array of 1 to 8 lowercase strings.
+
+Question: {question}"""
+
+
+async def _search_terms(question: str) -> list[str]:
+    """Ask Haiku for the terms to search for. Empty list if it fails or returns no terms."""
+    from poneglyph.services.llm import call_haiku
+
+    text, err = await call_haiku(_TERMS_PROMPT.format(question=question), max_tokens=200)
+    if err:
+        logger.warning("keyword search terms failed: %s", err)
+        return []
+    m = re.search(r"\[.*\]", text, re.S)
+    try:
+        terms = json.loads(m.group(0)) if m else []
+    except json.JSONDecodeError:
+        logger.warning("keyword search terms not JSON: %r", text[:200])
+        return []
+    return [t.strip().lower() for t in terms if isinstance(t, str) and len(t.strip()) >= 3][:8]
+
+
+def _keyword_matches(page_text: str, terms: list[str]) -> tuple[str, int]:
+    """Snippets around each match of any term, grouped by page. Returns (block, pages matched).
+
+    Terms match case-insensitively at the start of a word, with any whitespace between words,
+    so a stem such as "liquid" also finds "liquidity".
+    """
+    pattern = re.compile("|".join(r"\b" + r"\s+".join(re.escape(w) for w in t.split()) for t in terms), re.I)
+    parts = _PAGE_SPLIT.split(page_text)
+    lines: list[str] = []
+    pages = 0
+    for page, body in zip(parts[1::2], parts[2::2]):
+        # Rejoin words hyphenated across a line break ("trans-\naction"), then flatten whitespace
+        body = re.sub(r"\s+", " ", re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", body)).strip()
+        spans: list[list[int]] = []
+        for m in pattern.finditer(body):
+            start, end = max(0, m.start() - _SNIPPET_RADIUS), min(len(body), m.end() + _SNIPPET_RADIUS)
+            if spans and start <= spans[-1][1]:
+                spans[-1][1] = end
+            else:
+                spans.append([start, end])
+        if spans:
+            pages += 1
+            lines.extend(f"[p. {page}] ...{body[s:e]}..." for s, e in spans)
+    block = "\n".join(lines)
+    if len(block) > _MAX_MATCH_CHARS:
+        block = block[:_MAX_MATCH_CHARS] + "\n[More matches not shown]"
+    return block, pages
+
 
 # Skim fields to include in the context block (in display order)
 _SKIM_FIELDS = [
@@ -105,6 +173,26 @@ async def answer_paper_question(
     if not pdf_text:
         return "", "Could not extract text from PDF (encrypted or image-only)."
 
+    match_block = ""
+    if _EXHAUSTIVE_RE.search(question):
+        terms = await _search_terms(question)
+        if terms:
+            full_text = extract_pdf_text_with_pages(pdf_path, max_chars=_FULL_TEXT_CHARS) if is_partial else pdf_text
+            matches, n_pages = _keyword_matches(full_text, terms)
+            logger.info("keyword search for paper %s: terms=%s pages=%d", paper_id, terms, n_pages)
+            terms_str = ", ".join(f'"{t}"' for t in terms)
+            if matches:
+                match_block = (
+                    f"--- Text search of the whole paper for {terms_str} ---\n"
+                    "Every page below contains a match. Your answer must account for every one of these "
+                    "pages: include it in the list, or say briefly why the match is not relevant (for "
+                    "example a disclaimer or a different sense of the word). You may also add places that "
+                    "discuss the subject in other words.\n"
+                    f"{matches}\n\n"
+                )
+            else:
+                match_block = f"--- Text search of the whole paper for {terms_str} found no matches. ---\n\n"
+
     # Build context blocks
     skim_block = ""
     if skim_notes:
@@ -159,7 +247,7 @@ Paper: {title} ({year})
 Authors: {authors_str}
 Topic context: {topic_ctx}
 
-{skim_block}{deep_block}{partial_note}
+{skim_block}{deep_block}{match_block}{partial_note}
 PDF text (page-annotated):
 {pdf_text}"""
 
