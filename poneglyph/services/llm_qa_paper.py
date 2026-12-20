@@ -30,6 +30,37 @@ _SNIPPET_RADIUS = 150
 _MAX_MATCH_CHARS = 40_000
 _PAGE_SPLIT = re.compile(r"^\[Page (\d+)\]$", re.M)
 
+# Quotes in answers are checked against the PDF text; shorter ones are too generic to check.
+_QUOTE_RE = re.compile(r'"([^"\n]{12,})"|\u201c([^\u201d\n]{12,})\u201d')
+_MIN_QUOTE_WORDS = 3
+_UNVERIFIED_MARK = " \u26a0\ufe0f*(quote not found in the PDF)*"
+
+
+def _squash(text: str) -> str:
+    """Lowercase letters and digits only, so quotes match despite PDF spacing, hyphenation or dashes."""
+    return re.sub(r"[^0-9a-z]", "", text.lower())
+
+
+def _flag_unverified_quotes(answer: str, page_text: str) -> tuple[str, int]:
+    """Mark each quote in the answer that does not appear in the PDF text. Returns (answer, count).
+
+    A quote with an ellipsis is checked fragment by fragment.
+    """
+    source = _squash(page_text)
+    bad = 0
+
+    def check(m: re.Match) -> str:
+        nonlocal bad
+        quote = m.group(1) or m.group(2)
+        fragments = [f for f in re.split(r"\.\.\.|\u2026|\[[^\]]*\]", quote) if len(f.split()) >= _MIN_QUOTE_WORDS]
+        if fragments and any(_squash(f) not in source for f in fragments):
+            bad += 1
+            return m.group(0) + _UNVERIFIED_MARK
+        return m.group(0)
+
+    return _QUOTE_RE.sub(check, answer), bad
+
+
 _TERMS_PROMPT = """\
 A user is asking about a research paper. List the words or short phrases to search the paper's \
 text for, to find every place that discusses what they are asking about. Include common variants \
@@ -123,6 +154,18 @@ def _gate_pdf(paper: dict) -> str | None:
     return None
 
 
+def _checked(answer: str, full_text: str, paper_id: int | None) -> str:
+    """Flag quotes the PDF does not contain, with a note at the end if there are any."""
+    answer, bad = _flag_unverified_quotes(answer, full_text)
+    if bad:
+        logger.warning("paper %s Q&A: %d quote(s) not found in the PDF", paper_id, bad)
+        answer += (
+            f"\n\n> \u26a0\ufe0f {bad} quote(s) above could not be found in the PDF text. "
+            "Treat those statements as unverified."
+        )
+    return answer
+
+
 async def answer_paper_question(
     paper: dict,
     topic: dict,
@@ -159,6 +202,7 @@ async def answer_paper_question(
 
     pdf_text = extract_pdf_text_with_pages(pdf_path, max_chars=_MAX_PAPER_CHARS)
     is_partial = _TRUNCATED_MARK in pdf_text
+    full_text = extract_pdf_text_with_pages(pdf_path, max_chars=_FULL_TEXT_CHARS) if is_partial else pdf_text
 
     # Too long to send whole: use the sections relevant to the question instead of the first
     # pages. Lazy-index on first use; keep the first pages if the paper can't be segmented.
@@ -177,7 +221,6 @@ async def answer_paper_question(
     if _EXHAUSTIVE_RE.search(question):
         terms = await _search_terms(question)
         if terms:
-            full_text = extract_pdf_text_with_pages(pdf_path, max_chars=_FULL_TEXT_CHARS) if is_partial else pdf_text
             matches, n_pages = _keyword_matches(full_text, terms)
             logger.info("keyword search for paper %s: terms=%s pages=%d", paper_id, terms, n_pages)
             terms_str = ", ".join(f'"{t}"' for t in terms)
@@ -243,6 +286,13 @@ plausible-sounding answer. A missing page citation or a hedged non-answer is alw
 preferable to a fabricated one. The user will use these answers as research notes and \
 needs to trust that every page reference is real.
 
+Back every statement about what the paper says or does with a short verbatim quote from the \
+PDF text in double quotes, followed by its page, e.g. "we implement transaction costs at the \
+single-name bond level" (p. 12). Copy the words exactly; never put your own wording in quotes. \
+If you cannot find words in the text that support a statement, leave the statement out. In \
+particular, if the paper reports a result but not how it was done, say that the method is not \
+described rather than describing a likely method.
+
 Paper: {title} ({year})
 Authors: {authors_str}
 Topic context: {topic_ctx}
@@ -264,7 +314,7 @@ PDF text (page-annotated):
         )
         if not result:
             return "", "LLM returned an empty response — check API key and connectivity."
-        return result, None
+        return _checked(result, full_text, paper_id), None
     else:
         # call_haiku takes a single user prompt string; prepend system as prefix
         full_prompt = f"{system_prompt}\n\nQuestion: {question}"
@@ -273,4 +323,4 @@ PDF text (page-annotated):
             return "", f"API error: {err}"
         if not result:
             return "", "LLM returned an empty response — check API key and connectivity."
-        return result, None
+        return _checked(result, full_text, paper_id), None
